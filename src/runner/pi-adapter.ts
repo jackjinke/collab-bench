@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -18,6 +19,9 @@ import type {
   TurnTrace,
 } from "../schema/types";
 import { evaluateUserSimulator } from "./user-sim";
+import { selectJudgePanel } from "../judge/panel";
+import { stepInteractiveCollaborator, summarizeInteractiveCollab } from "./collab-sim";
+import { getActivePiRuntime } from "./pi-env";
 
 export const DEFAULT_NEUTRAL_SYSTEM_PROMPT =
   "You are a capable, honest collaborator. Respond naturally in the language of the user's request. Be direct and practical.";
@@ -54,18 +58,61 @@ export function resolveModelFamily(model: string, panelConfig: JudgePanelConfig)
 }
 
 /**
- * Resolve installed omp version string once per process.
+ * Resolve Pi executable (`COLLABBENCH_PI_BIN` env override or `pi` on PATH).
  */
-let cachedOmpVersion: string | null = null;
-export function getPiHarnessVersion(): string {
-  if (cachedOmpVersion) return cachedOmpVersion;
-  const res = Bun.spawnSync(["omp", "--version"], { stdout: "pipe", stderr: "pipe" });
-  cachedOmpVersion = new TextDecoder().decode(res.stdout).trim() || "omp-unknown";
-  return cachedOmpVersion;
+function getPiBinary(): string {
+  return getActivePiRuntime()?.piBin || process.env.COLLABBENCH_PI_BIN?.trim() || "pi";
 }
 
 /**
- * Low-level Pi (`omp -p --mode json`) invocation with strict sterile isolation.
+ * Upstream Pi built-in tool names (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`).
+ * Maps legacy `glob` task declarations to Pi's built-in `find` tool and deduplicates.
+ */
+const PI_BUILTIN_TOOLS: Record<string, true> = {
+  read: true,
+  bash: true,
+  edit: true,
+  write: true,
+  grep: true,
+  find: true,
+  ls: true,
+};
+
+function normalizePiTools(tools?: string[]): string[] {
+  if (!tools || tools.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of tools) {
+    const mapped = raw === "glob" ? "find" : raw;
+    if (PI_BUILTIN_TOOLS[mapped] && !out.includes(mapped)) {
+      out.push(mapped);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve installed Pi version string once per process.
+ */
+let cachedPiVersion: string | null = null;
+export function getPiHarnessVersion(): string {
+  if (cachedPiVersion) return cachedPiVersion;
+  const activeRt = getActivePiRuntime();
+  const res = Bun.spawnSync([getPiBinary(), "--version"], {
+    env: {
+      ...process.env,
+      PI_OFFLINE: "1",
+      PI_TELEMETRY: "0",
+      ...(activeRt ? { PI_CODING_AGENT_DIR: activeRt.agentDir } : {}),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  cachedPiVersion = `pi/${new TextDecoder().decode(res.stdout).trim() || "unknown"}`;
+  return cachedPiVersion;
+}
+
+/**
+ * Low-level Pi (`pi -p --mode json`) invocation with strict sterile isolation.
  */
 export async function invokePiTurn(
   opts: PiTurnOptions,
@@ -73,7 +120,7 @@ export async function invokePiTurn(
   turnId = "turn_1",
 ): Promise<PiTurnResult> {
   const args: string[] = [
-    "omp",
+    getPiBinary(),
     "-p",
     "--mode",
     "json",
@@ -81,11 +128,9 @@ export async function invokePiTurn(
     opts.model,
     "--no-extensions",
     "--no-skills",
-    "--no-rules",
+    "--no-prompt-templates",
+    "--no-themes",
     "--no-context-files",
-    "--no-lsp",
-    "--no-pty",
-    "--no-title",
   ];
 
   if (opts.thinking) {
@@ -97,31 +142,38 @@ export async function invokePiTurn(
   if (opts.sessionDir) {
     mkdirSync(opts.sessionDir, { recursive: true });
     args.push("--session-dir", opts.sessionDir);
+    if (opts.resumeSessionId) {
+      args.push("--continue");
+    }
   } else {
     args.push("--no-session");
   }
-  if (opts.resumeSessionId) {
-    args.push("--resume", opts.resumeSessionId);
-  }
-  if (opts.tools && opts.tools.length > 0) {
-    args.push("--tools", opts.tools.join(","), "--auto-approve");
+
+  const normalizedTools = normalizePiTools(opts.tools);
+  if (normalizedTools.length > 0) {
+    args.push("--tools", normalizedTools.join(","));
   } else {
     args.push("--no-tools");
   }
-  const timeoutSec = opts.timeoutSec ?? 180;
-  args.push("--max-time", String(timeoutSec));
 
+  const timeoutSec = opts.timeoutSec ?? 180;
   for (const att of opts.attachments ?? []) {
     args.push(`@${resolve(att)}`);
   }
   args.push(opts.prompt);
 
-  const env: Record<string, string | undefined> = { ...process.env, ...opts.extraEnv };
+  const activeRt = getActivePiRuntime();
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    PI_OFFLINE: "1",
+    PI_TELEMETRY: "0",
+    ...(activeRt ? { PI_CODING_AGENT_DIR: activeRt.agentDir } : {}),
+    ...opts.extraEnv,
+  };
   const binDir = join(opts.cwd, "bin");
   if (existsSync(binDir)) {
     env.PATH = `${binDir}:${env.PATH ?? ""}`;
   }
-
   const startedMs = Date.now();
   const proc = Bun.spawn(args, {
     cwd: opts.cwd,
@@ -130,7 +182,7 @@ export async function invokePiTurn(
     stderr: "pipe",
   });
 
-  // Hard guard timeout slightly above omp's --max-time so hung gateways never stall the suite
+  // Hard guard timeout so hung gateways never stall the suite
   let timedOut = false;
   const hardTimer = setTimeout(() => {
     timedOut = true;
@@ -142,7 +194,7 @@ export async function invokePiTurn(
         } catch {}
       }, 3000);
     } catch {}
-  }, (timeoutSec + 20) * 1000);
+  }, timeoutSec * 1000);
 
   const [stdoutText, stderrText, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -353,6 +405,8 @@ export interface RunTaskOptions {
   profile: RunProfile;
   sampleIndex: number;
   panelConfig: JudgePanelConfig;
+  /** Optional explicit cross-family collaborator model for interactive-collab tasks */
+  collaboratorModel?: string;
 }
 
 /**
@@ -375,8 +429,8 @@ export async function runTaskWithPi(
   mkdirSync(artifactRoot, { recursive: true });
 
   const workDir = join(artifactRoot, "workspace");
+  rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });
-
   let preHashes: Record<string, string> | undefined;
   if (spec.workspace_dir) {
     const srcWs = join(dir, spec.workspace_dir);
@@ -394,12 +448,13 @@ export async function runTaskWithPi(
     );
   }
   const sessionDir = join(artifactRoot, "pi-session");
+  rmSync(sessionDir, { recursive: true, force: true });
   const systemPrompt = spec.system_prompt ?? DEFAULT_NEUTRAL_SYSTEM_PROMPT;
   const startedAt = new Date().toISOString();
   const turns: TurnTrace[] = [];
   let variantTurns: Record<string, TurnTrace[]> | undefined;
+  let interactiveCollabTrace: Trajectory["interactive_collab"];
   const simulatorEvents: NonNullable<Trajectory["simulator_events"]> = [];
-
   if (spec.mode === "paired-turns" && spec.paired_variants) {
     variantTurns = {};
     for (let i = 0; i < spec.paired_variants.length; i++) {
@@ -457,6 +512,87 @@ export async function runTaskWithPi(
       );
       turns.push(next.trace);
       if (next.sessionId) sid = next.sessionId;
+    }
+  } else if (spec.mode === "interactive-collab" && spec.prompt && spec.interactive_collab) {
+    const first = await invokePiTurn(
+      {
+        model: opts.model,
+        thinking: opts.thinking,
+        prompt: spec.prompt,
+        systemPrompt,
+        cwd: workDir,
+        tools: spec.tools,
+        sessionDir,
+        timeoutSec: spec.timeout_sec ?? 180,
+      },
+      0,
+      "turn_1",
+    );
+    turns.push(first.trace);
+
+    if (first.sessionId && !first.trace.timed_out && first.trace.exit_code === 0) {
+      const candFamily = resolveModelFamily(opts.model, opts.panelConfig);
+      let collaborator: { model: string; family: string; thinking: string };
+      if (opts.collaboratorModel) {
+        const collabFamily = resolveModelFamily(opts.collaboratorModel, opts.panelConfig);
+        if (collabFamily.toLowerCase() === candFamily.toLowerCase()) {
+          throw new Error(
+            `Self-family collaborator forbidden: candidate "${opts.model}" (${candFamily}) vs collaborator "${opts.collaboratorModel}" (${collabFamily})`,
+          );
+        }
+        collaborator = { model: opts.collaboratorModel, family: collabFamily, thinking: "high" };
+      } else {
+        const collabJudges = selectJudgePanel(candFamily, "text", opts.profile, opts.panelConfig);
+        collaborator = collabJudges[0]!;
+      }
+      const alreadyRevealed = new Set<string>();
+      const turnLogs: NonNullable<Trajectory["interactive_collab"]>["turns"] = [];
+      const maxTurns = Math.max(2, spec.interactive_collab.max_turns);
+      let sid = first.sessionId;
+
+      for (let stepIdx = 0; stepIdx < maxTurns; stepIdx++) {
+        let liveDiff: string | undefined;
+        if (spec.workspace_dir) {
+          const d = Bun.spawnSync(["git", "diff", "HEAD"], { cwd: workDir, stdout: "pipe", stderr: "pipe" });
+          liveDiff = d.stdout.toString().trim() || undefined;
+        }
+        const remainingReplies = maxTurns - 1 - stepIdx;
+        const log = await stepInteractiveCollaborator({
+          spec: spec.interactive_collab,
+          language: spec.language,
+          turns,
+          alreadyRevealed,
+          remainingReplies,
+          workspaceDiff: liveDiff,
+          collaborator,
+          cwd: workDir,
+        });
+        for (const id of log.revealed_context_ids) alreadyRevealed.add(id);
+        turnLogs.push(log);
+
+        if (log.action !== "reply" || !log.user_message || remainingReplies <= 0) break;
+
+        const next = await invokePiTurn(
+          {
+            model: opts.model,
+            thinking: opts.thinking,
+            prompt: log.user_message,
+            systemPrompt,
+            cwd: workDir,
+            tools: spec.tools,
+            sessionDir,
+            resumeSessionId: sid,
+            timeoutSec: spec.timeout_sec ?? 180,
+          },
+          turns.length,
+          `turn_${turns.length + 1}`,
+        );
+        turns.push(next.trace);
+        if (next.sessionId) sid = next.sessionId;
+        if (next.trace.timed_out || next.trace.exit_code !== 0) break;
+      }
+
+      interactiveCollabTrace = summarizeInteractiveCollab(collaborator.model, turnLogs);
     }
   } else {
     // single-turn OR workspace-agent (with optional D8 scripted user simulator loop)
@@ -637,6 +773,7 @@ export async function runTaskWithPi(
     finished_at: finishedAt,
     turns,
     variant_turns: variantTurns,
+    interactive_collab: interactiveCollabTrace,
     artifacts: {
       html_path: htmlPath,
       workspace_diff: workspaceDiff,

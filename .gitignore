@@ -4,8 +4,10 @@ runs/
 # Extracted plaintext task files (committed only as password-protected archive in task-packs/)
 tasks/
 
-# Workstation-specific local overrides (e.g., private gateway routes or private discounts)
+# Workstation-specific local overrides & isolated Pi runtime (never commit credentials or local runtimes)
 config/*.local.yaml
+config/*.local.json
+.pi-runtime/
 
 # Dependencies & OS noise
 node_modules/

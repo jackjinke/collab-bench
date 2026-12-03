@@ -41,13 +41,20 @@ models:
     discount: 1.0
     note: "OpenAI GPT-6.1 Terra standard list price"
 
+  openai/gpt-6.2-sol:
+    input_per_1m: 2.5
+    output_per_1m: 12.0
+    cache_read_per_1m: 0.25
+    cache_write_per_1m: 2.5
+    discount: 1.0
+    note: "OpenAI GPT-6.2 Sol standard list price"
+
   openai/gpt-6.1-sol:
     input_per_1m: 2.5
     output_per_1m: 12.0
     cache_read_per_1m: 0.25
     cache_write_per_1m: 2.5
     discount: 1.0
-
   google/gemini-4-hydrogen:
     input_per_1m: 1.5
     output_per_1m: 7.5
@@ -72,10 +79,42 @@ models:
     discount: 1.0
     note: "DeepSeek Flash list price"
 
-  bytedance/doubao-seed-evolving:
+  bytedance/doubao-seed-evolving-1105:
     input_per_1m: 0.5
     output_per_1m: 2.0
     cache_read_per_1m: 0.1
     cache_write_per_1m: 0.5
     discount: 1.0
-    note: "ByteDance Doubao Seed Evolving list price"
+    note: "ByteDance Doubao Seed Evolving 1105 list price"
+
+  zai/glm-5.3-flash:
+    input_per_1m: 0.15
+    output_per_1m: 0.6
+    cache_read_per_1m: 0.03
+    cache_write_per_1m: 0.15
+    discount: 1.0
+    note: "Zhipu GLM-5.3 Flash list price"
+
+  mag/hy4-flash:
+    input_per_1m: 0.2
+    output_per_1m: 0.8
+    cache_read_per_1m: 0.04
+    cache_write_per_1m: 0.2
+    discount: 1.0
+    note: "Tencent HY4 Flash list price"
+
+  mag/step-5:
+    input_per_1m: 0.5
+    output_per_1m: 2.0
+    cache_read_per_1m: 0.1
+    cache_write_per_1m: 0.5
+    discount: 1.0
+    note: "StepFun Step-5 list price"
+
+  mag/doubao-seed-evolving:
+    input_per_1m: 0.5
+    output_per_1m: 2.0
+    cache_read_per_1m: 0.1
+    cache_write_per_1m: 0.5
+    discount: 1.0
+    note: "ByteDance Doubao Seed Evolving 1107 list price"
